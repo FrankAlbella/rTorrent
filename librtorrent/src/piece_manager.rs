@@ -230,7 +230,8 @@ impl PieceManager {
                 //println!("Saving piece {index} with data {data:#?}");
 
                 file.write_all(&data).await?;
-                println!("Piece {index} saved to disk!");
+                let download_percent = (index as f64 / piece_count as f64) * 100.0;
+                println!("Piece {index} saved to disk! Download {download_percent:.2}% complete.");
 
                 let mut map = self.piece_map.lock().unwrap();
                 map.insert(index, PieceStatus::OnDisk);

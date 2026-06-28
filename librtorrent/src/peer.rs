@@ -253,7 +253,7 @@ impl Peer {
     pub async fn connect(self: &mut Self, handshake: &Handshake) -> Result<(), ConnectionErr> {
         let mut stream = TcpStream::connect(format!("{}:{}", self.ip, self.port))
             .await
-            .map_err(|e| ConnectionErr::TokioConnectError(e))?;
+            .map_err(ConnectionErr::TokioConnectError)?;
 
         stream.write_all(&handshake.to_bytes()).await?;
 
