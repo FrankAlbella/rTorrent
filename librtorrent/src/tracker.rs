@@ -44,7 +44,6 @@ enum TrackerEvent {
     Stopped,
 }
 
-// TODO implement with thiserror::Error
 #[derive(Debug, Error)]
 pub enum TrackerErr {
     #[error("Invalid meta info")]
@@ -56,9 +55,9 @@ pub enum TrackerErr {
     #[error("FromBencodeTypeErr {0}")]
     FromBencodeTypeErr(#[from] FromBencodeTypeErr),
     #[error("Reqwest error {0}")]
-    ReqwestError(reqwest::Error),
+    ReqwestError(#[from] reqwest::Error),
     #[error("Serde error {0}")]
-    SerdeErr(serde_qs::Error),
+    SerdeErr(#[from] serde_qs::Error),
 }
 
 impl FromBencodemap for GetResponse {
@@ -121,28 +120,18 @@ impl GetRequest {
 pub async fn send_get_request(meta_info: &MetaInfo) -> Result<GetResponse, TrackerErr> {
     let url = construct_get_url(&meta_info)?;
     let client = Client::new();
-    let res = client
-        .get(url)
-        .send()
-        .await
-        .map_err(|req_error| TrackerErr::ReqwestError(req_error))?
-        .bytes()
-        .await
-        .map_err(|req_error| TrackerErr::ReqwestError(req_error))?;
+    let res = client.get(url).send().await?.bytes().await?;
 
-    let map = BencodeMap::try_decode(&res.into())
-        .map_err(|bencode_err| TrackerErr::BencodeParseErr(bencode_err))?;
+    let map = BencodeMap::try_decode(&res.into())?;
 
-    let deserial = GetResponse::from_bencodemap(&map)
-        .map_err(|from_error| TrackerErr::FromBencodeTypeErr(from_error))?;
+    let deserial = GetResponse::from_bencodemap(&map)?;
 
     Ok(deserial)
 }
 
 fn construct_get_url(meta_info: &MetaInfo) -> Result<Url, TrackerErr> {
     let payload = GetRequest::from_metainfo(&meta_info)?;
-    let params =
-        serde_qs::to_string(&payload).map_err(|serde_error| TrackerErr::SerdeErr(serde_error))?;
+    let params = serde_qs::to_string(&payload)?;
     let announce;
 
     match meta_info.announce.clone() {
@@ -156,5 +145,5 @@ fn construct_get_url(meta_info: &MetaInfo) -> Result<Url, TrackerErr> {
         params,
         byte_serialize(&meta_info.hash).collect::<String>(),
     ))
-    .map_err(|parse_error| TrackerErr::UrlParseError(parse_error))
+    .map_err(TrackerErr::UrlParseError)
 }
