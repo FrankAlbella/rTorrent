@@ -57,11 +57,9 @@ pub enum TrackerErr {
     #[error("FromBencodeTypeErr {0}")]
     FromBencodeTypeErr(#[from] FromBencodeTypeErr),
     #[error("Reqwest error {0}")]
-    ReqwestError(reqwest::Error),
+    ReqwestError(#[from] reqwest::Error),
     #[error("Serde error {0}")]
-    SerdeErr(serde_qs::Error),
-    #[error("Tracker error {0}")]
-    TrackerError(String),
+    SerdeErr(#[from] serde_qs::Error),
 }
 
 impl TryFrom<&BencodeMap> for GetResponse {

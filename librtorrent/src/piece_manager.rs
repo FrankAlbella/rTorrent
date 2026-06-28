@@ -213,6 +213,7 @@ impl PieceManager {
             .await?;
 
         let piece_count = self.piece_hashes.len();
+        println!("Piece count {piece_count}");
         for index in 0..piece_count {
             let buf = {
                 let map = self.piece_map.lock().unwrap();
@@ -226,7 +227,11 @@ impl PieceManager {
                 let file_offset = index as u64 * self.piece_length as u64;
                 file.seek(SeekFrom::Start(file_offset)).await?;
 
+                //println!("Saving piece {index} with data {data:#?}");
+
                 file.write_all(&data).await?;
+                let download_percent = (index as f64 / piece_count as f64) * 100.0;
+                println!("Piece {index} saved to disk! Download {download_percent:.2}% complete.");
 
                 let mut map = self.piece_map.lock().unwrap();
                 map.insert(index, PieceStatus::OnDisk);
