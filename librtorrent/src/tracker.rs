@@ -1,6 +1,6 @@
 use crate::{
     bencode::{BencodeMap, BencodeMapDecoder, BencodeParseErr},
-    meta_info::{FromBencodeTypeErr, FromBencodemap},
+    meta_info::{FileLayout, FromBencodeTypeErr},
     peer::Peer,
 };
 use reqwest::{Client, Url};
@@ -10,7 +10,7 @@ use thiserror::Error;
 use url::form_urlencoded::byte_serialize;
 use url::ParseError;
 
-use crate::meta_info::{MetaInfo, TorrentType};
+use crate::meta_info::MetaInfo;
 
 // GetResponse keys
 const INTERVAL_KEY: &str = "interval";
@@ -31,16 +31,18 @@ struct GetRequest {
 }
 
 #[derive(Debug)]
-pub struct GetResponse {
-    pub interval: Option<i64>,
-    pub peers: Option<Vec<Peer>>,
-    pub failure_reason: Option<String>,
+pub enum GetResponse {
+    Success { interval: i64, peers: Vec<Peer> },
+    Failure(String),
 }
 
-#[derive(Serialize)]
-enum TrackerEvent {
+#[derive(Serialize, Clone, Debug)]
+pub enum TrackerEvent {
+    #[serde(rename = "started")]
     Started,
+    #[serde(rename = "completed")]
     Completed,
+    #[serde(rename = "stopped")]
     Stopped,
 }
 
@@ -48,7 +50,7 @@ enum TrackerEvent {
 pub enum TrackerErr {
     #[error("Invalid meta info")]
     InvalidMetaInfo,
-    #[error("URL parse error")]
+    #[error("URL parse error {0}")]
     UrlParseError(#[from] ParseError),
     #[error("Bencode parse error {0}")]
     BencodeParseErr(#[from] BencodeParseErr),
@@ -60,84 +62,86 @@ pub enum TrackerErr {
     SerdeErr(#[from] serde_qs::Error),
 }
 
-impl FromBencodemap for GetResponse {
-    fn from_bencodemap(bencode_map: &BencodeMap) -> Result<Self, FromBencodeTypeErr> {
-        if !Self::is_valid_bencodemap(bencode_map) {
-            return Err(FromBencodeTypeErr::MissingValue(String::from(
-                "Missing values for GetResponse",
-            )));
-        }
+impl TryFrom<&BencodeMap> for GetResponse {
+    type Error = FromBencodeTypeErr;
 
-        let interval: Option<i64> = bencode_map.get_decode(INTERVAL_KEY);
+    fn try_from(bencode_map: &BencodeMap) -> Result<Self, Self::Error> {
         let failure_reason: Option<String> = bencode_map.get_decode(FAILURE_REASON_KEY);
 
-        let peers: Option<Vec<BencodeMap>> = bencode_map.get_decode(PEERS_KEY);
-
-        let peers_final: Option<Vec<Peer>>;
-
-        match peers {
-            Some(x) => peers_final = Some(Peer::from_bencodemap_list(&x)?),
-            None => peers_final = None,
+        if let Some(failure_reason) = failure_reason {
+            return Ok(Self::Failure(failure_reason));
         }
 
-        Ok(GetResponse {
-            interval: interval,
-            peers: peers_final,
-            failure_reason: failure_reason,
-        })
-    }
+        let interval: i64 =
+            bencode_map
+                .get_decode(INTERVAL_KEY)
+                .ok_or(FromBencodeTypeErr::MissingValue(
+                    "Missing interval value from tracker response".to_string(),
+                ))?;
 
-    fn is_valid_bencodemap(bencode_map: &BencodeMap) -> bool {
-        (bencode_map.contains_key(INTERVAL_KEY.as_bytes())
-            && bencode_map.contains_key(PEERS_KEY.as_bytes()))
-            || bencode_map.contains_key(FAILURE_REASON_KEY.as_bytes())
+        let peers = bencode_map
+            .get_decode::<Vec<BencodeMap>>(PEERS_KEY)
+            .map(|peer_maps| Peer::from_bencodemap_list(&peer_maps))
+            .transpose()?
+            .ok_or_else(|| {
+                FromBencodeTypeErr::MissingValue(
+                    "Missing peers value from tracker response".to_string(),
+                )
+            })?;
+
+        Ok(GetResponse::Success { interval, peers })
     }
 }
 
-impl GetRequest {
-    pub fn from_metainfo(meta_info: &MetaInfo) -> Result<Self, TrackerErr> {
-        let left;
+impl TryFrom<&MetaInfo> for GetRequest {
+    type Error = TrackerErr;
 
-        match meta_info.info.is_single_or_multi_file() {
-            TorrentType::SingleFile => {
-                left = meta_info.info.length.ok_or(TrackerErr::InvalidMetaInfo)?
-            }
-            TorrentType::MultiFile => todo!("Add support for multi-file torrents"),
-        }
+    fn try_from(meta_info: &MetaInfo) -> Result<Self, Self::Error> {
+        let left = match &meta_info.info.file_layout {
+            FileLayout::SingleFile { length } => length,
+            FileLayout::MultiFile { files } => todo!("Add support for multi-file torrents"),
+        };
 
         Ok(GetRequest {
-            peer_id: "12345678901234567890".to_string(),
+            peer_id: "-RB0001-000000000001".to_string(),
             ip: None,
             port: 6881,
             uploaded: 0,
             downloaded: 0,
-            left: left,
+            left: *left,
             event: None,
         })
     }
 }
 
-pub async fn send_get_request(meta_info: &MetaInfo) -> Result<GetResponse, TrackerErr> {
-    let url = construct_get_url(&meta_info)?;
+pub async fn send_get_request(
+    meta_info: &MetaInfo,
+    event: TrackerEvent,
+) -> Result<GetResponse, TrackerErr> {
+    let url = construct_get_url(meta_info, &event)?;
     let client = Client::new();
-    let res = client.get(url).send().await?.bytes().await?;
+    let res = client
+        .get(url)
+        .send()
+        .await
+        .map_err(TrackerErr::ReqwestError)?
+        .bytes()
+        .await
+        .map_err(TrackerErr::ReqwestError)?;
 
-    let map = BencodeMap::try_decode(&res.into())?;
+    let map = BencodeMap::try_decode(&res)?;
 
-    let deserial = GetResponse::from_bencodemap(&map)?;
-
-    Ok(deserial)
+    Ok(GetResponse::try_from(&map)?)
 }
 
-fn construct_get_url(meta_info: &MetaInfo) -> Result<Url, TrackerErr> {
-    let payload = GetRequest::from_metainfo(&meta_info)?;
-    let params = serde_qs::to_string(&payload)?;
-    let announce;
-
-    match meta_info.announce.clone() {
-        Some(url) => announce = url,
+fn construct_get_url(meta_info: &MetaInfo, event: &TrackerEvent) -> Result<Url, TrackerErr> {
+    let mut payload = GetRequest::try_from(meta_info)?;
+    payload.event = Some(event.clone());
+    let params = serde_qs::to_string(&payload).map_err(TrackerErr::SerdeErr)?;
+    let announce = match meta_info.announce.clone() {
+        Some(url) => url,
         _ => todo!("Support for torrents without announce field"),
-    }
+    };
 
     Url::from_str(&format!(
         "{}?{}&info_hash={}",

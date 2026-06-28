@@ -11,7 +11,7 @@ use tokio::{
     io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt},
 };
 
-use crate::meta_info::MetaInfo;
+use crate::meta_info::{FileLayout, MetaInfo};
 
 //const SAVE_BYTES_THRESHOLD: usize = 1 << 24; // 16 MB in bytes
 const SAVE_BYTES_THRESHOLD: usize = 1 << 20; // 8 MB in bytes
@@ -39,7 +39,7 @@ impl PieceManager {
             bitfield: RwLock::new(Self::meta_info_to_bitfield(meta_info)),
             piece_hashes: meta_info.info.get_piece_hashes(),
             piece_length: meta_info.info.piece_length as usize,
-            torrent_hash: meta_info.hash.clone(),
+            torrent_hash: meta_info.hash,
             piece_map: Mutex::new(HashMap::new()),
         };
 
@@ -59,9 +59,9 @@ impl PieceManager {
     }
 
     fn meta_info_to_bitfield(meta_info: &MetaInfo) -> BytesMut {
-        let total_length = match meta_info.info.length {
-            Some(length) => length,
-            None => todo!("Mutli-file torrents are not yet supported!"),
+        let total_length = match &meta_info.info.file_layout {
+            FileLayout::SingleFile { length } => length,
+            FileLayout::MultiFile { files } => todo!("Add support for multifile torrents"),
         };
         let piece_length = meta_info.info.piece_length;
         let num_pieces = (total_length + piece_length - 1) / piece_length;
@@ -75,7 +75,7 @@ impl PieceManager {
     }
 
     pub fn is_piece_valid(&self, piece_index: &usize, piece: &Bytes) -> bool {
-        let downloaded_hash: [u8; 20] = Sha1::digest(&piece).into();
+        let downloaded_hash: [u8; 20] = Sha1::digest(piece).into();
 
         if let Some(hash) = self.piece_hashes.get(*piece_index) {
             downloaded_hash == *hash
@@ -142,7 +142,7 @@ impl PieceManager {
     /// Verify piece hash and, if valid, store it and update local bitfield
     /// Returns true if the piece was successfully added, false otherwise.
     pub async fn add_piece(&self, index: &usize, bytes: Bytes) -> bool {
-        if self.is_piece_valid(&index, &bytes) {
+        if self.is_piece_valid(index, &bytes) {
             {
                 let mut map = self.piece_map.lock().unwrap();
                 map.insert(*index, PieceStatus::Completed(bytes));
@@ -273,7 +273,7 @@ impl PieceManager {
 
 #[cfg(test)]
 mod tests {
-    use crate::meta_info::TorrentInfo;
+    use crate::meta_info::{FileLayout, TorrentInfo};
 
     use super::*;
 
@@ -289,8 +289,7 @@ mod tests {
                 name: "test".to_string(),
                 piece_length: 2 << 14,
                 pieces: vec![],
-                length: Some(8),
-                files: None,
+                file_layout: FileLayout::SingleFile { length: 8 },
                 private: None,
             },
         };
@@ -311,8 +310,7 @@ mod tests {
                 name: "test".to_string(),
                 piece_length: 2 << 14,
                 pieces: vec![],
-                length: Some(8),
-                files: None,
+                file_layout: FileLayout::SingleFile { length: 8 },
                 private: None,
             },
         };
@@ -333,8 +331,7 @@ mod tests {
                 name: "test".to_string(),
                 piece_length: 2 << 14,
                 pieces: vec![],
-                length: Some(8),
-                files: None,
+                file_layout: FileLayout::SingleFile { length: 8 },
                 private: None,
             },
         };

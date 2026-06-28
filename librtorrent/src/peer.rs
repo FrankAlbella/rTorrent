@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use bytes::{BufMut, Bytes, BytesMut};
+use bytes::{Bytes, BytesMut};
 use thiserror::Error;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -10,8 +10,8 @@ use tokio::{
 use crate::{
     bencode::{BencodeMap, BencodeMapDecoder},
     handshake::Handshake,
-    message::{Message, MessageErr, MessageType},
-    meta_info::{FromBencodeTypeErr, FromBencodemap},
+    message::{Message, MessageErr},
+    meta_info::FromBencodeTypeErr,
     piece_manager::PieceManager,
 };
 
@@ -49,24 +49,19 @@ pub enum PeerState {
     Idle,
 }
 
-impl FromBencodemap for Peer {
-    fn from_bencodemap(bencode_map: &BencodeMap) -> Result<Self, FromBencodeTypeErr> {
-        if !Self::is_valid_bencodemap(bencode_map) {
-            return Err(FromBencodeTypeErr::MissingValue(String::from(
-                "Missing values for peer",
-            )));
-        }
+impl TryFrom<&BencodeMap> for Peer {
+    type Error = FromBencodeTypeErr;
 
-        // Safe unwraps because we checked the values exist in the map above
+    fn try_from(bencode_map: &BencodeMap) -> Result<Self, Self::Error> {
         let peer_id: Option<String> = bencode_map.get_decode(PEER_ID_KEY);
-        let ip: String = bencode_map.get_decode(IP_KEY).unwrap();
-        let port: i64 = bencode_map.get_decode(PORT_KEY).unwrap();
+        let ip: String = bencode_map
+            .get_decode(IP_KEY)
+            .ok_or(FromBencodeTypeErr::MissingValue(IP_KEY.to_string()))?;
+        let port: i64 = bencode_map
+            .get_decode(PORT_KEY)
+            .ok_or(FromBencodeTypeErr::MissingValue(IP_KEY.to_string()))?;
 
         Ok(Peer::new(peer_id, ip, port))
-    }
-
-    fn is_valid_bencodemap(bencode_map: &BencodeMap) -> bool {
-        bencode_map.contains_key(IP_KEY.as_bytes()) && bencode_map.contains_key(PORT_KEY.as_bytes())
     }
 }
 
@@ -103,12 +98,9 @@ impl Peer {
     }
 
     pub fn from_bencodemap_list(
-        bencode_map: &Vec<BencodeMap>,
+        bencode_map: &[BencodeMap],
     ) -> Result<Vec<Self>, FromBencodeTypeErr> {
-        bencode_map
-            .iter()
-            .map(|x| Peer::from_bencodemap(x))
-            .collect()
+        bencode_map.iter().map(Peer::try_from).collect()
     }
 
     pub async fn start(
@@ -151,13 +143,13 @@ impl Peer {
     }
 
     pub async fn send_interested(&mut self) -> Result<(), ConnectionErr> {
-        let message = Message::new(1, Some(MessageType::Interested as u8), None);
+        let message = Message::Interested;
 
         self.log("Sending interested message");
 
         let res = self.send_message(&message).await?;
 
-        if res.id != Some(MessageType::Unchoke as u8) {
+        if !matches!(res, Message::Unchoke) {
             return Err(ConnectionErr::UnexpectedMessage(
                 "Expected unchoke message".to_string(),
             ));
@@ -174,8 +166,8 @@ impl Peer {
         piece_length: u64,
     ) -> Result<Bytes, ConnectionErr> {
         // Send request for piece
-        const MAX_BLOCK_SIZE: usize = (2 as usize).pow(14);
-        let num_blocks = (piece_length as usize + MAX_BLOCK_SIZE - 1) / MAX_BLOCK_SIZE;
+        const MAX_BLOCK_SIZE: usize = 1 << 14; // 16KB
+        let num_blocks = (piece_length as usize).div_ceil(MAX_BLOCK_SIZE);
         let mut piece_buffer = BytesMut::with_capacity(piece_length as usize);
         let mut remaining = piece_length as usize;
 
@@ -185,32 +177,31 @@ impl Peer {
         for block_index in 0..num_blocks {
             let offset = block_index * MAX_BLOCK_SIZE;
             let block_size = MAX_BLOCK_SIZE.min(remaining);
-            remaining = remaining - block_size;
+            remaining -= block_size;
 
-            let mut buf = BytesMut::with_capacity(12);
-            buf.put_u32(piece_index as u32); // index
-            buf.put_u32(offset as u32); // begin
-            buf.put_u32(block_size as u32); // length
-
-            let message = Message {
-                length: 13,
-                id: Some(MessageType::Request as u8),
-                payload: Some(buf.freeze()),
+            let message = Message::Request {
+                index: piece_index as u32,
+                begin: offset as u32,
+                length: block_size as u32,
             };
 
             self.log("Sending request message");
 
             let res = self.send_message(&message).await?;
 
-            if res.id != Some(MessageType::Piece as u8) {
-                return Err(ConnectionErr::UnexpectedMessage(
-                    "Expected piece message".to_string(),
-                ));
-            }
-
-            if let Some(payload) = res.payload {
-                // Skip the first 8 bytes (piece index and offset)
-                piece_buffer.extend_from_slice(&payload[8..]);
+            match res {
+                Message::Piece {
+                    index: _,
+                    begin: _,
+                    block,
+                } => {
+                    piece_buffer.extend_from_slice(&block);
+                }
+                _ => {
+                    return Err(ConnectionErr::UnexpectedMessage(
+                        "Expected piece message".to_string(),
+                    ));
+                }
             }
 
             self.log(&format!(
@@ -224,24 +215,14 @@ impl Peer {
     }
 
     pub async fn send_bitfield(&mut self, bitfield: &Bytes) -> Result<Bytes, ConnectionErr> {
-        let msg = Message {
-            length: (bitfield.len() + 1) as u32,
-            id: Some(MessageType::Bitfield as u8),
-            payload: Some(bitfield.clone()),
+        let msg = Message::Bitfield {
+            bitfield: bitfield.clone(),
         };
 
         let result = self.send_message(&msg).await;
 
         match result {
-            Ok(msg) if msg.id == Some(MessageType::Bitfield as u8) => {
-                if let Some(payload) = msg.payload {
-                    Ok(payload)
-                } else {
-                    Err(ConnectionErr::UnexpectedMessage(
-                        "Expected Bitfield message payload to be Some".to_string(),
-                    ))
-                }
-            }
+            Ok(Message::Bitfield { bitfield: payload }) => Ok(payload),
             Err(e) => Err(e),
             _ => Err(ConnectionErr::UnexpectedMessage(
                 "Expected Bitfield message".to_string(),
@@ -250,7 +231,7 @@ impl Peer {
     }
 
     /// Establishes a connection and performs handshake with peer
-    pub async fn connect(self: &mut Self, handshake: &Handshake) -> Result<(), ConnectionErr> {
+    pub async fn connect(&mut self, handshake: &Handshake) -> Result<(), ConnectionErr> {
         let mut stream = TcpStream::connect(format!("{}:{}", self.ip, self.port))
             .await
             .map_err(ConnectionErr::TokioConnectError)?;
@@ -261,7 +242,7 @@ impl Peer {
         stream.read_exact(&mut buf).await?;
 
         if let Ok(hs) = Handshake::from_bytes(&buf) {
-            if hs.is_valid(&handshake) {
+            if hs.is_valid(handshake) {
                 self.socket = Some(stream);
                 self.my_state = PeerState::Choked;
                 self.their_state = PeerState::Choked;
