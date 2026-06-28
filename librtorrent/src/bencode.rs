@@ -1,4 +1,6 @@
-use std::{collections::BTreeMap, fmt::Display, iter::Peekable, path::PathBuf};
+use std::{
+    collections::BTreeMap, fmt::Display, iter::Peekable, path::PathBuf, string::FromUtf8Error,
+};
 
 use thiserror::Error;
 
@@ -10,15 +12,7 @@ const DICTIONARY_PREFIX: u8 = b'd';
 const DICTIONARY_SUFFIX: u8 = b'e';
 const STRING_DELIMITER: u8 = b':';
 
-const ERROR_MISSING_PREFIX: &str = "Missing prefix value";
-const ERROR_MISSING_SUFFIX: &str = "Missing suffix value";
-const ERROR_INVALID_INTEGER: &str = "Invalid integer";
-const ERROR_NON_NUMERIC_CHARACTER: &str = "Non-numeric character in integer";
-const ERROR_NEGATIVE_ZERO: &str = "-0 is an invalid integer";
-const ERROR_NOT_ENOUGH_CHARS: &str = "Not enough characters";
 const ERROR_INVALID_KEY: &str = "Invalid key. Keys must be of type String";
-const ERROR_INVALID_UTF8: &str = "Error converting bytes to UTF8";
-const ERROR_INVALID_DICT: &str = "Invalid dictionary";
 
 #[derive(Debug, PartialEq, Eq, Clone)]
 pub enum BencodeType {
@@ -28,12 +22,12 @@ pub enum BencodeType {
     String(Vec<u8>),
 }
 
-#[derive(Debug, Error)]
+#[derive(Debug, Error, PartialEq)]
 pub enum BencodeGetErr {
     #[error("Invalid type, must be string")]
     InvalidType,
     #[error("Invalid UTF-8 String")]
-    InvalidUtf8,
+    InvalidUtf8(#[from] FromUtf8Error),
     #[error("Invalid conversion to provided type")]
     InvalidConversion,
 }
@@ -124,15 +118,11 @@ impl BencodeMapDecoder for BencodeMap {
 
     fn try_decode(bytes: &Vec<u8>) -> Result<BencodeMap, BencodeParseErr> {
         match bytes.first() {
-            Some(_) => match read_dictionary(&mut bytes.iter().cloned().peekable().clone())? {
-                BencodeType::Dictionary(x) => Ok(x),
-                _ => Err(BencodeParseErr::InvalidDictionaryBencode(String::from(
-                    ERROR_INVALID_DICT,
-                ))),
-            },
-            None => Err(BencodeParseErr::InvalidDictionaryBencode(String::from(
-                ERROR_MISSING_PREFIX,
-            ))),
+            Some(_) => {
+                BencodeMap::try_from(&read_dictionary(&mut bytes.iter().cloned().peekable())?)
+                    .map_err(BencodeParseErr::BencodeGetErr)
+            }
+            None => Err(BencodeParseErr::PrefixMissing),
         }
     }
 
@@ -183,8 +173,8 @@ impl BencodeType {
 
     pub fn get_utf8_string(self: &Self) -> Result<String, BencodeGetErr> {
         match self {
-            Self::String(x) => String::from_utf8(x.clone()).map_err(|_| BencodeGetErr::InvalidUtf8),
-            _ => Err(BencodeGetErr::InvalidUtf8),
+            Self::String(x) => String::from_utf8(x.clone()).map_err(BencodeGetErr::InvalidUtf8),
+            _ => Err(BencodeGetErr::InvalidType),
         }
     }
 }
@@ -193,16 +183,26 @@ impl BencodeType {
 pub enum BencodeParseErr {
     #[error("Empty bencode")]
     EmptyBencode,
-    #[error("Invalid bencode type found")]
+    #[error("Invalid bencode type found: {0}")]
     InvalidBencode(String),
-    #[error("Invalid integer bencode type found")]
-    InvalidIntegerBencode(String),
-    #[error("Invalid list bencode type found")]
-    InvalidListBencode(String),
-    #[error("Invalid dictionary bencode type found")]
-    InvalidDictionaryBencode(String),
-    #[error("Invalid string bencode type found")]
-    InvalidStringBencode(String),
+    #[error("Prefix missing")]
+    PrefixMissing,
+    #[error("Suffix missing")]
+    SuffixMissing,
+    #[error("Invalid Integer")]
+    InvalidInteger,
+    #[error("Invalid (non-numeric) character in integer")]
+    InvalidCharacterInInteger,
+    #[error("Invalid integer value of -0")]
+    InvalidNegativeZero,
+    #[error("Invalid string length; not enough characters")]
+    InvalidStringLength,
+    #[error("Invalid UTF8 String; could not convert bytes to UTF8 String")]
+    InvalidUtf8String,
+    #[error("Invalid dictionary key; key must be of type String")]
+    InvalidDictionaryKey,
+    #[error("BencodeGetErr")]
+    BencodeGetErr(#[from] BencodeGetErr),
 }
 
 pub fn decode_to_vec(encoded_value: &Vec<u8>) -> Result<Vec<BencodeType>, BencodeParseErr> {
@@ -242,23 +242,17 @@ fn read_integer(iter: &mut impl Iterator<Item = u8>) -> Result<BencodeType, Benc
             b'0'..=b'9' => temp.push(char::from(x)),
             INT_PREFIX => continue,
             INT_SUFFIX => break,
-            _ => {
-                return Err(BencodeParseErr::InvalidIntegerBencode(String::from(
-                    ERROR_NON_NUMERIC_CHARACTER,
-                )))
-            }
+            _ => return Err(BencodeParseErr::InvalidCharacterInInteger),
         }
     }
 
     if temp == "-0" {
-        return Err(BencodeParseErr::InvalidIntegerBencode(String::from(
-            ERROR_NEGATIVE_ZERO,
-        )));
+        return Err(BencodeParseErr::InvalidNegativeZero);
     }
 
     temp.parse()
         .map(BencodeType::Integer)
-        .map_err(|_| BencodeParseErr::InvalidIntegerBencode(String::from(ERROR_INVALID_INTEGER)))
+        .map_err(|_| BencodeParseErr::InvalidInteger)
 }
 
 fn read_list(
@@ -267,9 +261,7 @@ fn read_list(
     match iter.next() {
         Some(x) if x == LIST_PREFIX => {}
         _ => {
-            return Err(BencodeParseErr::InvalidListBencode(String::from(
-                ERROR_MISSING_PREFIX,
-            )));
+            return Err(BencodeParseErr::PrefixMissing);
         }
     }
 
@@ -286,9 +278,7 @@ fn read_list(
         }
     }
 
-    Err(BencodeParseErr::InvalidListBencode(String::from(
-        ERROR_MISSING_SUFFIX,
-    )))
+    Err(BencodeParseErr::SuffixMissing)
 }
 
 fn read_dictionary(
@@ -297,9 +287,7 @@ fn read_dictionary(
     match iter.next() {
         Some(x) if x == DICTIONARY_PREFIX => {}
         _ => {
-            return Err(BencodeParseErr::InvalidDictionaryBencode(String::from(
-                ERROR_MISSING_PREFIX,
-            )));
+            return Err(BencodeParseErr::PrefixMissing);
         }
     }
 
@@ -311,45 +299,37 @@ fn read_dictionary(
                 return Ok(BencodeType::Dictionary(result));
             }
             b'0'..=b'9' => {
-                let key = read_value(iter)?.get_string().map_err(|_| {
-                    BencodeParseErr::InvalidDictionaryBencode(String::from(ERROR_INVALID_KEY))
-                })?;
+                let key = read_value(iter)?
+                    .get_string()
+                    .map_err(|_| BencodeParseErr::InvalidDictionaryKey)?;
                 let value = read_value(iter)?;
                 result.insert(key, value);
             }
             _ => {
-                return Err(BencodeParseErr::InvalidDictionaryBencode(String::from(
-                    ERROR_INVALID_KEY,
-                )));
+                return Err(BencodeParseErr::InvalidDictionaryKey);
             }
         }
     }
 
-    Err(BencodeParseErr::InvalidDictionaryBencode(String::from(
-        ERROR_MISSING_SUFFIX,
-    )))
+    Err(BencodeParseErr::SuffixMissing)
 }
 
 fn read_string(iter: &mut impl Iterator<Item = u8>) -> Result<BencodeType, BencodeParseErr> {
     let len_str = String::from_utf8(iter.take_while(|&ch| ch != STRING_DELIMITER).collect())
-        .map_err(|_| BencodeParseErr::InvalidStringBencode(String::from(ERROR_INVALID_UTF8)))?;
+        .map_err(|_| BencodeParseErr::InvalidUtf8String)?;
 
     if len_str.is_empty() {
-        return Err(BencodeParseErr::InvalidStringBencode(String::from(
-            ERROR_MISSING_PREFIX,
-        )));
+        return Err(BencodeParseErr::PrefixMissing);
     }
 
-    let len: usize = len_str.parse().map_err(|_| {
-        BencodeParseErr::InvalidStringBencode(String::from(ERROR_NON_NUMERIC_CHARACTER))
-    })?;
+    let len: usize = len_str
+        .parse()
+        .map_err(|_| BencodeParseErr::InvalidCharacterInInteger)?;
 
     let result: Vec<u8> = iter.take(len).collect();
 
     if result.len() != len {
-        return Err(BencodeParseErr::InvalidStringBencode(String::from(
-            ERROR_NOT_ENOUGH_CHARS,
-        )));
+        return Err(BencodeParseErr::InvalidStringLength);
     }
 
     Ok(BencodeType::String(result))
@@ -424,9 +404,7 @@ mod tests {
     #[test]
     fn read_integer_invalid_format() {
         let mut data = "ie3".bytes().into_iter();
-        let expected = Err(BencodeParseErr::InvalidIntegerBencode(String::from(
-            ERROR_INVALID_INTEGER,
-        )));
+        let expected = Err(BencodeParseErr::InvalidInteger);
 
         let result = read_integer(&mut data);
 
@@ -436,9 +414,7 @@ mod tests {
     #[test]
     fn read_integer_non_numeric() {
         let mut data = "i0te".bytes().into_iter();
-        let expected = Err(BencodeParseErr::InvalidIntegerBencode(String::from(
-            ERROR_NON_NUMERIC_CHARACTER,
-        )));
+        let expected = Err(BencodeParseErr::InvalidCharacterInInteger);
 
         let result = read_integer(&mut data);
 
@@ -448,9 +424,7 @@ mod tests {
     #[test]
     fn read_integer_neg_zero() {
         let mut data = "i-0e".bytes().into_iter();
-        let expected = Err(BencodeParseErr::InvalidIntegerBencode(String::from(
-            ERROR_NEGATIVE_ZERO,
-        )));
+        let expected = Err(BencodeParseErr::InvalidNegativeZero);
 
         let result = read_integer(&mut data);
 
@@ -480,9 +454,7 @@ mod tests {
     #[test]
     fn read_string_invalid_len_char() {
         let mut data = "4r:test".bytes().into_iter();
-        let expected = Err(BencodeParseErr::InvalidStringBencode(String::from(
-            ERROR_NON_NUMERIC_CHARACTER,
-        )));
+        let expected = Err(BencodeParseErr::InvalidCharacterInInteger);
 
         let result = read_string(&mut data);
 
@@ -492,9 +464,7 @@ mod tests {
     #[test]
     fn read_string_not_enough_chars() {
         let mut data = "4:hi".bytes().into_iter();
-        let expected = Err(BencodeParseErr::InvalidStringBencode(String::from(
-            ERROR_NOT_ENOUGH_CHARS,
-        )));
+        let expected = Err(BencodeParseErr::InvalidStringLength);
 
         let result = read_string(&mut data);
 
@@ -504,9 +474,7 @@ mod tests {
     #[test]
     fn read_string_no_len() {
         let mut data = ":hi".bytes().into_iter();
-        let expected = Err(BencodeParseErr::InvalidStringBencode(String::from(
-            ERROR_MISSING_PREFIX,
-        )));
+        let expected = Err(BencodeParseErr::PrefixMissing);
 
         let result = read_string(&mut data);
 
@@ -543,9 +511,7 @@ mod tests {
     #[test]
     fn read_list_invalid_string() {
         let mut data = "l24:spam4:eggse".bytes().into_iter().peekable();
-        let expected = Err(BencodeParseErr::InvalidStringBencode(String::from(
-            ERROR_NOT_ENOUGH_CHARS,
-        )));
+        let expected = Err(BencodeParseErr::InvalidStringLength);
 
         let result = read_list(&mut data);
 
@@ -565,9 +531,7 @@ mod tests {
     #[test]
     fn read_list_missing_prefix() {
         let mut data = "i2ee".bytes().into_iter().peekable();
-        let expected = Err(BencodeParseErr::InvalidListBencode(String::from(
-            ERROR_MISSING_PREFIX,
-        )));
+        let expected = Err(BencodeParseErr::PrefixMissing);
 
         let result = read_list(&mut data);
 
@@ -577,9 +541,7 @@ mod tests {
     #[test]
     fn read_list_missing_suffix() {
         let mut data = "li2e".bytes().into_iter().peekable();
-        let expected = Err(BencodeParseErr::InvalidListBencode(String::from(
-            ERROR_MISSING_SUFFIX,
-        )));
+        let expected = Err(BencodeParseErr::SuffixMissing);
 
         let result = read_list(&mut data);
 
@@ -643,9 +605,7 @@ mod tests {
     #[test]
     fn read_dictionary_missing_prefix() {
         let mut data = "3:cow3:moo4:spam4:eggse".bytes().into_iter().peekable();
-        let expected = Err(BencodeParseErr::InvalidDictionaryBencode(String::from(
-            ERROR_MISSING_PREFIX,
-        )));
+        let expected = Err(BencodeParseErr::PrefixMissing);
 
         let result = read_dictionary(&mut data);
 
@@ -655,9 +615,7 @@ mod tests {
     #[test]
     fn read_dictionary_invalid_key() {
         let mut data = "die33:moo4:spam4:eggse".bytes().into_iter().peekable();
-        let expected = Err(BencodeParseErr::InvalidDictionaryBencode(String::from(
-            ERROR_INVALID_KEY,
-        )));
+        let expected = Err(BencodeParseErr::InvalidDictionaryKey);
 
         let result = read_dictionary(&mut data);
 
@@ -667,9 +625,7 @@ mod tests {
     #[test]
     fn read_dictionary_missing_suffix() {
         let mut data = "d3:cow3:moo4:spam4:eggs".bytes().into_iter().peekable();
-        let expected = Err(BencodeParseErr::InvalidDictionaryBencode(String::from(
-            ERROR_MISSING_SUFFIX,
-        )));
+        let expected = Err(BencodeParseErr::SuffixMissing);
 
         let result = read_dictionary(&mut data);
 
